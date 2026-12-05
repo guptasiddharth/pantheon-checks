@@ -193,15 +193,30 @@ await step("a repo whose committed .mcp.json says `pantheon mcp` still gets Pant
   const ask = (cwd) => {
     const got = spawnSync("claude.cmd", ["mcp", "get", "pantheon"], { cwd, env: joiner.env, encoding: "utf8", shell: true, timeout: 60_000 });
     const said = `${got.stdout ?? ""}${got.stderr ?? ""}`;
-    return { said, cmd: /Command:\s*(.+)/i.exec(said)?.[1]?.trim() ?? "", local: /scope:\s*local/i.test(said), connected: /Status:.*Connected/i.test(said) };
+    return { said, cmd: /Command:\s*(.+)/i.exec(said)?.[1]?.trim() ?? "", args: /Args:\s*(.+)/i.exec(said)?.[1]?.trim() ?? "", local: /scope:\s*local/i.test(said),
+      connected: /Status:.*Connected/i.test(said), unchecked: /Status:.*Not checked/i.test(said) };
   };
   const long = ask(realpathSync.native(repo));
   if (!long.local || /^pantheon(\.cmd)?$/i.test(long.cmd)) throw new Error(`Claude Code in ${realpathSync.native(repo)} would not start the override:\n${long.said.slice(-400)}`);
   const short = ask(repo);
-  if (/^pantheon(\.cmd)?$/i.test(short.cmd) || !short.connected) throw new Error(`Claude Code in ${repo} would not start a working pantheon:\n${short.said.slice(-400)}`);
+  if (/^pantheon(\.cmd)?$/i.test(short.cmd)) throw new Error(`Claude Code in ${repo} would start the committed bare pantheon:\n${short.said.slice(-400)}`);
+  // Claude Code (seen in 2.1.337, 5 Dec 2026) no longer starts a server to check it in a folder nobody has opened
+  // with it: "Status: Not checked (folder not trusted; run `claude` here)". That says nothing about the entry, so
+  // the entry it names is started here, the way a host starts it. Any other status but Connected still fails.
+  let shortSaid = "connected";
+  if (!short.connected) {
+    if (!short.unchecked) throw new Error(`Claude Code in ${repo} would not start a working pantheon:\n${short.said.slice(-400)}`);
+    const named = short.local ? e : cj.mcpServers?.pantheon;
+    if (!named?.command || norm(named.command) !== norm(short.cmd) || norm((named.args ?? []).join(" ")) !== norm(short.args)) {
+      throw new Error(`Claude Code in ${repo} names an entry that is not the one in .claude.json (${named?.command ?? "none"} ${(named?.args ?? []).join(" ")}):\n${short.said.slice(-400)}`);
+    }
+    const b = await handshake(named.command, named.args ?? [], joiner.env, repo);
+    if (!b.ok) throw new Error(`the entry Claude Code names in ${repo} does not start: ${b.why}`);
+    shortSaid = `not checked by Claude Code (a folder it does not trust yet), started here instead: ${b.tools} tools`;
+  }
   const a = await handshake(e.command, e.args ?? [], joiner.env, repo);
   if (!a.ok) throw new Error(`the override does not start: ${a.why}`);
-  return `override starts (${a.tools} tools); Claude Code in the folder: local scope${short.local ? "" : "; from its short path: the user entry, connected"}`;
+  return `override starts (${a.tools} tools); Claude Code in the folder: local scope${short.local ? "" : `; from its short path: the user entry, ${shortSaid}`}`;
 });
 
 await step("the wake-up hook is a command that actually runs", () => {
