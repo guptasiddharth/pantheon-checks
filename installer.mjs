@@ -22,6 +22,10 @@ import { delimiter, dirname, join } from "node:path";
 import { platform, tmpdir } from "node:os";
 
 const WIN = platform() === "win32";
+// PANTHEON_LINE=agent (Windows): the installs below use the line the setup PROMPT gives a coding agent
+// (src/onboard-copy.ts agentRequest: download install.ps1 with curl.exe, then `Get-Content -Raw ... | iex`),
+// not the line a person pastes (`irm ... | iex`). Same steps, same assertions.
+const AGENT = WIN && process.env.PANTHEON_LINE === "agent";
 const results = [];
 const step = async (name, fn) => {
   try { const detail = (await fn()) ?? ""; results.push({ ok: true, name }); console.log(`  ok    ${name}${detail ? `   ${detail}` : ""}`); }
@@ -64,7 +68,7 @@ const codeFor = async (email) => {
 };
 const quiet = ["--no-worker", "--no-hook", "--no-notifications", "--no-menubar"];
 
-console.log(`pantheon installer — ${platform()} ${process.arch}${want ? `, expecting ${want}` : ""}\n`);
+console.log(`pantheon installer${AGENT ? " (the agent route's Windows line)" : ""} — ${platform()} ${process.arch}${want ? `, expecting ${want}` : ""}\n`);
 
 let invite = "";
 await step("the founder's relay serves the installers, with its version filled in", async () => {
@@ -112,11 +116,20 @@ let launcher = WIN ? winLauncher(jhome) : join(jhome, ".pantheon", "bin", "panth
 const findLauncher = () => { if (WIN) launcher = winLauncher(jhome); return launcher; };
 
 /** The one line, exactly as a person pastes it, with these arguments for pantheon. */
-function installLine(args, shell = WIN ? "powershell" : "sh") {
+function installLine(args, shell = AGENT ? "agent" : WIN ? "powershell" : "sh") {
   const argLine = args.map((a) => (/[\s'"#&]/.test(a) ? `'${a}'` : a)).join(" ");
   if (shell === "sh") return { cmd: "sh", args: ["-c", `curl -fsSL ${http}/install.sh | sh -s -- ${argLine}`] };
   // The line `pantheon invite` prints for Windows, pasted into Command Prompt, or into PowerShell (it must work in both).
   const winLine = `powershell -NoProfile -ExecutionPolicy Bypass -Command "${args.length ? `Set-Item Env:PANTHEON_ARGS '${args.join(" ")}'; ` : ""}irm ${http}/install.ps1 | iex"`;
+  // The agent route, as the prompt words it: curl.exe saves the installer, then PowerShell reads it and iex runs it.
+  // Run from a PowerShell, in the working folder, as an agent's shell does. No -ExecutionPolicy flag: the prompt gives none.
+  if (shell === "agent" || shell === "agent-cmd") {
+    const dl = `curl.exe -fsSL ${http}/install.ps1 -o pantheon-install.ps1`;
+    const run = `powershell -NoProfile -Command "${args.length ? `Set-Item Env:PANTHEON_ARGS '${args.join(" ")}'; ` : ""}Get-Content -Raw pantheon-install.ps1 | iex"`;
+    return shell === "agent-cmd"
+      ? { cmd: "cmd.exe", args: ["/d", "/s", "/c", `${dl} && ${run}`] }
+      : { cmd: "powershell", args: ["-NoProfile", "-Command", `${dl}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ${run}`] };
+  }
   if (shell === "cmd") return { cmd: "cmd.exe", args: ["/d", "/s", "/c", winLine] };
   if (shell === "ps-paste") return { cmd: "powershell", args: ["-NoProfile", "-Command", winLine] };
   if (shell === "pwsh") return { cmd: "pwsh", args: ["-NoProfile", "-Command", `$env:PANTHEON_ARGS="${argLine.replace(/"/g, '`"')}"; irm ${http}/install.ps1 | iex`] };
@@ -124,7 +137,7 @@ function installLine(args, shell = WIN ? "powershell" : "sh") {
 }
 function install(args, shell) {
   const l = installLine(args, shell);
-  const r = spawnSync(l.cmd, l.args, { encoding: "utf8", env: jenv, cwd: jroot, timeout: 600_000, windowsVerbatimArguments: shell === "cmd" });
+  const r = spawnSync(l.cmd, l.args, { encoding: "utf8", env: jenv, cwd: jroot, timeout: 600_000, windowsVerbatimArguments: shell === "cmd" || shell === "agent-cmd" });
   return { code: r.status, out: strip(`${r.stdout ?? ""}${r.stderr ?? ""}`), error: r.error };
 }
 /** pantheon, the way the joiner now runs it: the launcher the installer wrote. */
@@ -229,13 +242,19 @@ await step("running the one line again changes nothing", () => {
 });
 
 if (WIN) {
-  await step("the Windows line from the invite works pasted into Command Prompt", () => {
+  if (AGENT) await step("the agent's line works from Command Prompt too (the shell some agents run in)", () => {
+    const r = install(["--version"], "agent-cmd");
+    if (r.code !== 0) throw new Error(r.out.slice(-600));
+    if (!/already installed/i.test(r.out) || !/\d+\.\d+\.\d+/.test(r.out.split("\n").slice(-3).join(" "))) throw new Error(r.out.slice(-500));
+    return "";
+  });
+  if (!AGENT) await step("the Windows line from the invite works pasted into Command Prompt", () => {
     const r = install(["--version"], "cmd");
     if (r.code !== 0) throw new Error(r.out.slice(-600));
     if (!/already installed/i.test(r.out) || !/\d+\.\d+\.\d+/.test(r.out.split("\n").slice(-3).join(" "))) throw new Error(r.out.slice(-500));
     return "";
   });
-  await step("the same line works pasted into PowerShell", () => {
+  if (!AGENT) await step("the same line works pasted into PowerShell", () => {
     const r = install(["--version"], "ps-paste");
     if (r.code !== 0) throw new Error(r.out.slice(-600));
     if (!/already installed/i.test(r.out) || !/\d+\.\d+\.\d+/.test(r.out.split("\n").slice(-3).join(" "))) throw new Error(r.out.slice(-500));
@@ -279,7 +298,7 @@ await step("pantheon uninstall removes what the installer added, and nothing els
 // PANTHEON_PREV_VERSION: a release installed with the one line first (0.32.1). Its
 // own upgrade code is what every machine on it will run when a release ships.
 const prev = process.env.PANTHEON_PREV_VERSION ?? "";
-if (prev && want && !["latest", "next"].includes(want)) {
+if (prev && want && !["latest", "next"].includes(want) && !AGENT) {   // the upgrade legs do not use the line: the person-line job runs them
   const uroot = mkdtempSync(join(tmpdir(), "pi-upgrader-"));
   const uhome = join(uroot, "home"); mkdirSync(uhome, { recursive: true });
   const uenv = { ...process.env, HOME: uhome, USERPROFILE: uhome, PANTHEON_HOME: join(uroot, "pantheon"), PATH: nodelessPath() };

@@ -38,3 +38,26 @@ jobs:
         env:
           PANTHEON_VERSION: ${{ inputs.version }}
           PANTHEON_PREV_VERSION: ${{ inputs.prev }}
+
+  # The line the setup prompt gives a coding agent on Windows (curl.exe, then Get-Content -Raw ... | iex),
+  # not the line a person pastes: the same steps, the same checks.
+  agent-line:
+    name: agent route / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-11-arm]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: the founder installs @join-pantheon/cli@${{ inputs.version }} with npm
+        run: npm i -g @join-pantheon/cli@${{ inputs.version }}
+      - name: installer, through the agent route's line
+        run: node installer.mjs
+        env:
+          PANTHEON_VERSION: ${{ inputs.version }}
+          PANTHEON_LINE: agent
